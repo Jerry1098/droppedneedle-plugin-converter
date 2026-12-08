@@ -14,7 +14,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import List, Optional, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 LOSSLESS_EXTS = {".flac", ".wav", ".alac", ".aif", ".aiff"}
 LOSSY_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".wma"}
@@ -79,7 +79,8 @@ def transcode_file(
 ) -> bool:
     """Transcode source audio to Opus preserving audio, tags, and album artwork."""
     log = logger or logging.getLogger("droppedneedle-plugin-converter")
-    temp_target = target.with_suffix(".tmp.opus")
+    # Non-audio suffix so DroppedNeedle's scanner never indexes the partial file.
+    temp_target = target.with_name(target.name + ".part")
     target.parent.mkdir(parents=True, exist_ok=True)
 
     pic_info = extract_flac_picture_block(source, logger=log)
@@ -289,6 +290,40 @@ def find_unconverted_tracks_in_db(
     return tracks
 
 
+# Audio columns DroppedNeedle shows for an Opus file. bit_rate is kbps, derived from
+# the new size over the unchanged duration; Opus has no bit depth; ffmpeg's aformat
+# downmixes anything above stereo.
+OPUS_AUDIO_COLUMNS_SQL = (
+    "bit_rate = CASE WHEN duration_seconds > 0 "
+    "THEN CAST(ROUND(file_size_bytes * 8.0 / duration_seconds / 1000) AS INTEGER) END, "
+    "bit_depth = NULL, channels = MIN(channels, 2)"
+)
+
+
+def repair_opus_audio_columns(db_path: Path, logger: Optional[logging.Logger] = None) -> int:
+    """Fix Opus rows converted by older plugin versions that kept the FLAC's audio columns."""
+    log = logger or logging.getLogger("droppedneedle-plugin-converter")
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=15.0)
+        conn.execute("PRAGMA busy_timeout = 15000")
+        # DroppedNeedle never records a bit depth for Opus, so one marks a stale row.
+        cur = conn.execute(
+            f"UPDATE local_tracks SET {OPUS_AUDIO_COLUMNS_SQL}, row_revision = row_revision + 1 "
+            "WHERE file_format = 'opus' AND bit_depth IS NOT NULL"
+        )
+        conn.commit()
+        if cur.rowcount:
+            log.info("Repaired audio properties of %d converted track(s)", cur.rowcount)
+        return cur.rowcount
+    except Exception as err:
+        log.warning("Failed repairing Opus audio properties in %s: %s", db_path, err)
+        return 0
+    finally:
+        if conn:
+            conn.close()
+
+
 def update_track_in_db(
     db_path: Path,
     track: TrackRecord,
@@ -316,6 +351,16 @@ def update_track_in_db(
             conn.execute("PRAGMA busy_timeout = 15000")
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
+            # DroppedNeedle's scanner may index the new .opus before we get here,
+            # creating a second row at (root_id, relative_path). Drop that duplicate
+            # so the original row keeps its identity, album links and play history.
+            cursor.execute(
+                "DELETE FROM local_tracks WHERE id != ? AND relative_path = ? "
+                "AND root_id = (SELECT root_id FROM local_tracks WHERE id = ?)",
+                (track.track_id, new_relative_path, track.track_id),
+            )
+            if cursor.rowcount:
+                log.info("Removed %d duplicate row(s) for %s", cursor.rowcount, new_relative_path)
             cursor.execute(
                 "UPDATE local_tracks SET "
                 "file_path = ?, relative_path = ?, path_hash = ?, "
@@ -337,6 +382,10 @@ def update_track_in_db(
                 conn.execute("ROLLBACK")
                 log.warning("Track %s not found in local_tracks to update", track.track_id)
                 return False
+            # Separate statement: SET expressions read the old row, and bit_rate needs the new size.
+            cursor.execute(
+                f"UPDATE local_tracks SET {OPUS_AUDIO_COLUMNS_SQL} WHERE id = ?", (track.track_id,)
+            )
             conn.execute("COMMIT")
             return True
         except sqlite3.OperationalError as err:
@@ -433,6 +482,9 @@ class AutoOpusConverter:
         convert_lossy = str(self.ctx.settings.get("convert_lossy", "")).lower() in ("true", "1", "yes")
         convert_existing = str(self.ctx.settings.get("convert_existing", "")).lower() in ("true", "1", "yes")
 
+        if db_path.exists():
+            repair_opus_audio_columns(db_path, logger=self.ctx.logger)
+
         since_ms = None if convert_existing else self.started_at_ms
         tracks = find_unconverted_tracks_in_db(
             db_path, convert_lossy, since_imported_at_ms=since_ms, logger=self.ctx.logger
@@ -480,6 +532,9 @@ class AutoOpusConverter:
                 continue
 
             dest = src.with_suffix(".opus")
+            if dest.exists() and not delete_source:
+                # Kept source got re-indexed as its own track; it's already converted.
+                continue
             rel_dest = Path(track.relative_path).with_suffix(".opus").as_posix()
 
             self.ctx.logger.info("Transcoding %s -> %s (embed_art=%s)", src.name, dest.name, embed_art)

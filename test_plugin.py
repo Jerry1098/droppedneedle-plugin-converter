@@ -18,6 +18,7 @@ from plugin import (
     calculate_path_hash,
     find_tracks_in_db,
     find_unconverted_tracks_in_db,
+    repair_opus_audio_columns,
     transcode_file,
     update_track_in_db,
     __version__,
@@ -58,7 +59,12 @@ class TestPlugin(unittest.TestCase):
                 download_task_id TEXT,
                 row_revision INTEGER,
                 availability TEXT DEFAULT 'indexed',
-                imported_at INTEGER DEFAULT 0
+                imported_at INTEGER DEFAULT 0,
+                duration_seconds REAL,
+                bit_rate INTEGER,
+                bit_depth INTEGER,
+                channels INTEGER,
+                UNIQUE (root_id, relative_path)
             )
             """
         )
@@ -139,7 +145,7 @@ class TestPlugin(unittest.TestCase):
         self.assertTrue(len(version_line) > 0)
         toml_version = version_line[0].split("=")[1].strip().strip('"').strip("'")
         self.assertEqual(__version__, toml_version)
-        self.assertEqual(__version__, "0.1.0")
+        self.assertEqual(__version__, "0.1.1")
 
     def test_calculate_path_hash(self):
         path = "Artist/Album/01. Track.opus"
@@ -471,6 +477,66 @@ class TestPlugin(unittest.TestCase):
 
         # Source file must NOT be deleted because DB update failed (0 rows)
         self.assertTrue(wav_file.exists())
+
+    def test_update_replaces_scanner_duplicate_row(self):
+        opus_file = self.music_dir / "08. Race.opus"
+        self._create_synthetic_wav(opus_file)
+        conn = sqlite3.connect(self.db_path)
+        conn.executemany(
+            "INSERT INTO local_tracks (id, root_id, file_path, relative_path, file_format, row_revision) VALUES (?, 'r1', ?, ?, ?, 1)",
+            [
+                ("trk_orig", str(opus_file.with_suffix(".flac")), "A/B/08. Race.flac", "flac"),
+                ("trk_scanner", str(opus_file), "A/B/08. Race.opus", "opus"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        track = TrackRecord("trk_orig", opus_file.with_suffix(".flac"), "A/B/08. Race.flac")
+        self.assertTrue(update_track_in_db(self.db_path, track, opus_file, "A/B/08. Race.opus"))
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT id, file_format FROM local_tracks").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("trk_orig", "opus")])
+
+    def test_update_sets_opus_audio_columns(self):
+        opus_file = self.music_dir / "09. Rate.opus"
+        opus_file.write_bytes(b"x" * 20_000)  # 20 kB over 1 s = 160 kbps
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO local_tracks (id, root_id, relative_path, file_format, row_revision, "
+            "duration_seconds, bit_rate, bit_depth, channels) VALUES "
+            "('trk_rate', 'r1', 'A/09. Rate.flac', 'flac', 1, 1.0, 1000, 24, 6)"
+        )
+        conn.commit()
+        conn.close()
+
+        track = TrackRecord("trk_rate", opus_file.with_suffix(".flac"), "A/09. Rate.flac")
+        self.assertTrue(update_track_in_db(self.db_path, track, opus_file, "A/09. Rate.opus"))
+
+        conn = sqlite3.connect(self.db_path)
+        row = conn.execute("SELECT bit_rate, bit_depth, channels FROM local_tracks").fetchone()
+        conn.close()
+        self.assertEqual(row, (160, None, 2))
+
+    def test_repair_fixes_stale_opus_rows_only(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.executemany(
+            "INSERT INTO local_tracks (id, root_id, relative_path, file_format, row_revision, "
+            "duration_seconds, file_size_bytes, bit_rate, bit_depth, channels) VALUES (?, 'r1', ?, ?, 1, 1.0, 20000, 1000, ?, 2)",
+            [("stale", "a.opus", "opus", 16), ("flac", "b.flac", "flac", 16)],
+        )
+        conn.commit()
+        conn.close()
+
+        self.assertEqual(repair_opus_audio_columns(self.db_path), 1)
+        self.assertEqual(repair_opus_audio_columns(self.db_path), 0)
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT id, bit_rate, bit_depth FROM local_tracks ORDER BY id").fetchall()
+        conn.close()
+        self.assertEqual(rows, [("flac", 1000, 16), ("stale", 160, None)])
 
     def test_update_track_in_db_returns_false_on_missing_id(self):
         wav_file = self.music_dir / "07. Missing.opus"
