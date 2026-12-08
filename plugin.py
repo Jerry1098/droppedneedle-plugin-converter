@@ -14,7 +14,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import List, Optional, Tuple
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 LOSSLESS_EXTS = {".flac", ".wav", ".alac", ".aif", ".aiff"}
 LOSSY_EXTS = {".mp3", ".m4a", ".aac", ".ogg", ".wma"}
@@ -349,18 +349,30 @@ def update_track_in_db(
         try:
             conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
             conn.execute("PRAGMA busy_timeout = 15000")
+            # Off by default in SQLite; without it deletes leave orphaned child rows.
+            conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.cursor()
             # DroppedNeedle's scanner may index the new .opus before we get here,
             # creating a second row at (root_id, relative_path). Drop that duplicate
             # so the original row keeps its identity, album links and play history.
-            cursor.execute(
-                "DELETE FROM local_tracks WHERE id != ? AND relative_path = ? "
+            dup_ids = [r[0] for r in cursor.execute(
+                "SELECT id FROM local_tracks WHERE id != ? AND relative_path = ? "
                 "AND root_id = (SELECT root_id FROM local_tracks WHERE id = ?)",
                 (track.track_id, new_relative_path, track.track_id),
-            )
-            if cursor.rowcount:
-                log.info("Removed %d duplicate row(s) for %s", cursor.rowcount, new_relative_path)
+            )]
+            if dup_ids:
+                # Children with ON DELETE RESTRICT (artists, identities, ...) would block
+                # the delete, so clear every table referencing local_tracks first.
+                marks = ",".join("?" * len(dup_ids))
+                children = cursor.execute(
+                    "SELECT m.name, f.\"from\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f "
+                    "WHERE m.type = 'table' AND f.\"table\" = 'local_tracks'"
+                ).fetchall()
+                for table, column in children:
+                    cursor.execute(f'DELETE FROM "{table}" WHERE "{column}" IN ({marks})', dup_ids)
+                cursor.execute(f"DELETE FROM local_tracks WHERE id IN ({marks})", dup_ids)
+                log.info("Removed %d duplicate row(s) for %s", len(dup_ids), new_relative_path)
             cursor.execute(
                 "UPDATE local_tracks SET "
                 "file_path = ?, relative_path = ?, path_hash = ?, "

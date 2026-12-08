@@ -145,7 +145,7 @@ class TestPlugin(unittest.TestCase):
         self.assertTrue(len(version_line) > 0)
         toml_version = version_line[0].split("=")[1].strip().strip('"').strip("'")
         self.assertEqual(__version__, toml_version)
-        self.assertEqual(__version__, "0.1.1")
+        self.assertEqual(__version__, "0.1.2")
 
     def test_calculate_path_hash(self):
         path = "Artist/Album/01. Track.opus"
@@ -489,6 +489,10 @@ class TestPlugin(unittest.TestCase):
                 ("trk_scanner", str(opus_file), "A/B/08. Race.opus", "opus"),
             ],
         )
+        conn.execute("CREATE TABLE local_track_artists (local_track_id TEXT NOT NULL REFERENCES local_tracks(id) ON DELETE RESTRICT, artist TEXT)")
+        conn.execute("CREATE TABLE local_track_lyrics (local_track_id TEXT PRIMARY KEY REFERENCES local_tracks(id) ON DELETE CASCADE)")
+        conn.executemany("INSERT INTO local_track_artists VALUES (?, 'x')", [("trk_orig",), ("trk_scanner",)])
+        conn.execute("INSERT INTO local_track_lyrics VALUES ('trk_scanner')")
         conn.commit()
         conn.close()
 
@@ -497,8 +501,12 @@ class TestPlugin(unittest.TestCase):
 
         conn = sqlite3.connect(self.db_path)
         rows = conn.execute("SELECT id, file_format FROM local_tracks").fetchall()
+        orphans = conn.execute("SELECT * FROM pragma_foreign_key_check").fetchall()
+        artists = conn.execute("SELECT local_track_id FROM local_track_artists").fetchall()
         conn.close()
         self.assertEqual(rows, [("trk_orig", "opus")])
+        self.assertEqual(orphans, [])
+        self.assertEqual(artists, [("trk_orig",)])
 
     def test_update_sets_opus_audio_columns(self):
         opus_file = self.music_dir / "09. Rate.opus"
